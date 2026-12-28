@@ -5,6 +5,7 @@ import sys
 import random
 import asyncio
 import nodriver as uc
+from urllib.parse import quote
 
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -58,7 +59,7 @@ async def descargar_por_goteo():
                     continue
 
                 print(f"🎯 Tarea actual: {info['nombre']} - {anio}")
-                url_league = f"https://www.fotmob.com/api/data/leagues?id={l_id}&season={anio}"
+                url_league = f"https://www.fotmob.com/api/data/leagues?id={l_id}&season={quote(anio)}"
                 page = await browser.get(url_league)
                 data_l = await obtener_json_seguro(page)
                 if data_l == "REINTENTAR": return

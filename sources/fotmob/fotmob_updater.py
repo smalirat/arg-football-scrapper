@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import time
@@ -5,12 +6,14 @@ import sys
 import random
 import asyncio
 import nodriver as uc
+from urllib.parse import quote
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from configs.config import FOTMOB_CONFIG
 
-CHROME_PROFILE_PATH = r"D:\Argstats\chrome_profile"
-BASE_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "jsons", "fotmob"))
+# Mismas carpetas que fotmob_scraper.py (corriéndolo desde la raíz del repo)
+CHROME_PROFILE_PATH = "./chrome_profile"
+BASE_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "data", "fotmob"))
 
 async def obtener_json_seguro(page):
     """Extrae el JSON y detecta si es necesario el desbloqueo humano."""
@@ -51,7 +54,7 @@ async def actualizar_liga_especifica(liga_id, anio):
     try:
         print(f"🎯 Forzando actualización para Liga ID: {liga_id} - Año: {anio}")
         
-        url_league = f"https://www.fotmob.com/api/data/leagues?id={liga_id}&season={anio}"
+        url_league = f"https://www.fotmob.com/api/data/leagues?id={liga_id}&season={quote(anio)}"
         page = await browser.get(url_league)
         data_l = await obtener_json_seguro(page)
         
@@ -99,9 +102,12 @@ async def actualizar_liga_especifica(liga_id, anio):
             await asyncio.sleep(10)
 
 if __name__ == "__main__":
-    # Configura aquí qué torneo exacto quieres forzar a descargar.
-    # 112 = Liga Profesional, 10007 = Copa de la Liga Profesional
-    LIGA_OBJETIVO = "112" 
-    ANIO_OBJETIVO = "2026"
-    
-    uc.loop().run_until_complete(actualizar_liga_especifica(LIGA_OBJETIVO, ANIO_OBJETIVO))
+    # Ej.: python sources/fotmob/fotmob_updater.py 112 2026
+    #      python sources/fotmob/fotmob_updater.py 8965 "2016/2017"
+    # IDs de cada competición en configs/config.py (112 = Liga Profesional, 10007 = Copa de la Liga Profesional)
+    parser = argparse.ArgumentParser(description="Baja los partidos que faltan de una liga y temporada de FotMob.")
+    parser.add_argument("liga", help="ID de la liga en FotMob")
+    parser.add_argument("temporada", help='Temporada tal como la publica FotMob: "2026", "2016/2017"...')
+    args = parser.parse_args()
+
+    uc.loop().run_until_complete(actualizar_liga_especifica(args.liga, args.temporada))

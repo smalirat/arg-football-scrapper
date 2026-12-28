@@ -38,6 +38,62 @@ def upsert_edicion(conn, torneo, temporada):
     """), {"torneo": torneo, "temp": temporada})
     return res.scalar()
 
+def entero(valor):
+    try: return int(valor)
+    except (TypeError, ValueError): return None
+
+def upsert_perfil(conn, p):
+    """Datos del jugador que vienen en la alineación; lo que no viene no pisa lo que ya estaba."""
+    conn.execute(text("""
+        INSERT INTO jugadores (jugador_id, nombre_completo, nombre, apellido, pais, pais_codigo,
+                               posicion_habitual_id, opta_id, seleccion_id)
+        VALUES (:jid, :nom, :n, :a, :pais, :cod, :pos, :opta, :sel)
+        ON CONFLICT (jugador_id) DO UPDATE SET
+            nombre_completo = EXCLUDED.nombre_completo,
+            nombre = COALESCE(EXCLUDED.nombre, jugadores.nombre),
+            apellido = COALESCE(EXCLUDED.apellido, jugadores.apellido),
+            pais = COALESCE(EXCLUDED.pais, jugadores.pais),
+            pais_codigo = COALESCE(EXCLUDED.pais_codigo, jugadores.pais_codigo),
+            posicion_habitual_id = COALESCE(EXCLUDED.posicion_habitual_id, jugadores.posicion_habitual_id),
+            opta_id = COALESCE(EXCLUDED.opta_id, jugadores.opta_id),
+            seleccion_id = COALESCE(EXCLUDED.seleccion_id, jugadores.seleccion_id)
+    """), {"jid": p['id'], "nom": extraer_nombre(p.get('name')), "n": p.get('firstName') or None,
+           "a": p.get('lastName') or None, "pais": p.get('countryName') or None, "cod": p.get('countryCode') or None,
+           # 0 arquero, 1 defensor, 2 mediocampista, 3 delantero
+           "pos": p.get('usualPlayingPositionId'), "opta": str(p['optaId']) if p.get('optaId') else None,
+           "sel": p.get('nationalTeamId') or None})
+
+def upsert_arbitro(conn, info):
+    """Árbitro del infoBox (FotMob no le da ID: se identifica por nombre)."""
+    arb = info.get('Referee') or {}
+    if not arb.get('text'): return None
+    return conn.execute(text("""
+        INSERT INTO arbitros (nombre_completo, pais, pais_codigo) VALUES (:nom, :pais, :cod)
+        ON CONFLICT (nombre_completo) DO UPDATE SET
+            pais = COALESCE(EXCLUDED.pais, arbitros.pais), pais_codigo = COALESCE(EXCLUDED.pais_codigo, arbitros.pais_codigo)
+        RETURNING arbitro_id
+    """), {"nom": arb['text'], "pais": arb.get('country') or None, "cod": arb.get('countryCode') or None}).scalar()
+
+def upsert_estadio(conn, info):
+    """Estadio del infoBox (sin ID en FotMob: se identifica por nombre y ciudad)."""
+    est = info.get('Stadium') or {}
+    if not est.get('name'): return None
+    # "Ciudad, Provincia": FotMob a veces corta el texto, pero la ciudad (antes de la coma) llega entera
+    ciudad, _, provincia = str(est.get('city') or '').partition(',')
+    return conn.execute(text("""
+        INSERT INTO estadios (nombre, ciudad, provincia, pais, capacidad, latitud, longitud, superficie)
+        VALUES (:nom, :ciudad, :prov, :pais, :cap, :lat, :lon, :sup)
+        ON CONFLICT (nombre, ciudad) DO UPDATE SET
+            provincia = CASE WHEN length(EXCLUDED.provincia) > coalesce(length(estadios.provincia), 0)
+                             THEN EXCLUDED.provincia ELSE estadios.provincia END,
+            pais = COALESCE(EXCLUDED.pais, estadios.pais), capacidad = COALESCE(EXCLUDED.capacidad, estadios.capacidad),
+            latitud = COALESCE(EXCLUDED.latitud, estadios.latitud), longitud = COALESCE(EXCLUDED.longitud, estadios.longitud),
+            superficie = COALESCE(EXCLUDED.superficie, estadios.superficie)
+        RETURNING estadio_id
+    """), {"nom": est['name'], "ciudad": ciudad.strip() or None, "prov": provincia.strip() or None, "pais": est.get('country') or None,
+           "cap": entero(est.get('capacity')), "lat": est.get('lat'), "lon": est.get('long'),
+           "sup": est.get('surface') or None}).scalar()
+
 # --- Estadísticas de jugador ------------------------------------------------
 # Columnas de stats_jugador_partido que salen de playerStats: (columna, clave
 # de FotMob, "value" o "total" en las fracciones). Son las métricas que también
@@ -195,7 +251,41 @@ def extraer_nombre(obj_name):
 # (ej. "Liga Profesional Clausura" · "2026"). FotMob cambió de formato con el
 # tiempo, así que se normaliza al formato de la base.
 
-ALIAS_LIGA = {"Primera B Nacional": "Primera Nacional"}
+ALIAS_LIGA = {
+    "Primera B Nacional": "Primera Nacional",
+    # Nombres viejos de FotMob: quedan con el prefijo que agrupa a cada competición en la web
+    "Primera Apertura": "Liga Profesional Apertura",
+    "Primera Clausura": "Liga Profesional Clausura",
+    "Primera Torneo Inicial": "Liga Profesional Inicial",
+    "Primera Torneo Final": "Liga Profesional Final",
+    "Torneo De Transicion": "Primera Nacional",
+    "Torneo De Transicion Promotion Group": "Primera Nacional Promotion Group",
+    "Fase Primer Ascenso Zona A": "Primera Nacional Fase Primer Ascenso Zona A",
+    "Fase Primer Ascenso Zona B": "Primera Nacional Fase Primer Ascenso Zona B",
+    "Fase Segundo Ascenso Zona A": "Primera Nacional Fase Segundo Ascenso Zona A",
+    "Fase Segundo Ascenso Zona B": "Primera Nacional Fase Segundo Ascenso Zona B",
+}
+
+def temporada_de(season):
+    """Temporada de FotMob sin la etapa: '2013/2014 - Inicial' -> '2013/2014'."""
+    return str(season).split(' - ')[0].strip() if season else None
+
+def temporadas_por_partido(carpeta_leagues):
+    """
+    {partido_id: temporada} según los archivos de liga. El matchDetails no dice
+    la temporada, y en las que cruzan dos años (2013/2014) el año de la fecha
+    partiría la misma edición en dos.
+    """
+    temporadas = {}
+    for archivo in Path(carpeta_leagues).glob('*.json'):
+        with open(archivo, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        temporada = temporada_de((data.get('details') or {}).get('selectedSeason'))
+        partidos = (data.get('fixtures') or {}).get('allMatches') or data.get('leagueOverviewMatches') or []
+        for m in partidos:
+            if temporada and m.get('id'):
+                temporadas[int(m['id'])] = temporada
+    return temporadas
 
 def ronda_playoff(texto):
     """'8th Finals' -> '1/8', 'Quarter-finals' -> '1/4', 'Semi-finals' -> '1/2', 'Final' -> 'final'"""
@@ -241,7 +331,7 @@ def edicion_de_tabla(liga, tabla):
     # Una zona suelta pertenece a la liga; cualquier otro nombre es su propia competición
     if re.fullmatch(r"(Zona|Group|Grupo)\s+\S+", tabla):
         return liga, tabla
-    return tabla, None
+    return ALIAS_LIGA.get(tabla, tabla), None
 
 
 
@@ -257,7 +347,7 @@ def procesar_ligas(conn, carpeta_leagues):
             if not detalles:
                 continue
             torneo = html.unescape(detalles.get('name') or 'Desconocido')
-            temporada = detalles.get('selectedSeason')
+            temporada = temporada_de(detalles.get('selectedSeason'))
             tables_data = data.get('table') or []
             if tables_data and isinstance(tables_data, list) and tables_data[0].get('data'):
                 t_data = tables_data[0]['data']
@@ -316,7 +406,8 @@ def procesar_ligas(conn, carpeta_leagues):
 
 
 
-def procesar_partidos(conn, carpeta_matches):
+def procesar_partidos(conn, carpeta_matches, temporadas=None):
+    temporadas = temporadas or {}
     archivos = list(Path(carpeta_matches).glob('*.json'))
     print(f"Procesando {len(archivos)} archivos de partidos...")
 
@@ -332,7 +423,8 @@ def procesar_partidos(conn, carpeta_matches):
                 continue
             partido_id = int(gen['matchId'])
             fecha = gen.get('matchTimeUTCDate')
-            año = fecha[:4] if fecha else "Desc"
+            # La temporada del fixture; si el partido no está en ningún archivo de liga, el año de la fecha
+            año = temporadas.get(partido_id) or (fecha[:4] if fecha else "Desc")
             etapa, ronda, es_playoff = normalizar_ronda(gen.get('matchRound', 'N/A'))
             # Copa Argentina 2024 y 2025 llegan como sub-liga "Cup" (parentLeagueId 9305)
             # y la Supercopa Argentina (liga 9381) con el nombre en inglés, "Super Cup"
@@ -341,6 +433,7 @@ def procesar_partidos(conn, carpeta_matches):
                 nombre_liga = 'Copa Argentina'
             elif gen.get('leagueId') == 9381:
                 nombre_liga = 'Supercopa Argentina'
+            nombre_liga = ALIAS_LIGA.get(nombre_liga, nombre_liga)
             torneo = normalizar_torneo(nombre_liga, etapa, es_playoff)
             edicion_id = upsert_edicion(conn, torneo, año)
             loc_id = head['teams'][0]['id']
@@ -354,21 +447,41 @@ def procesar_partidos(conn, carpeta_matches):
                 pens = status['reason']['penalties']
                 penales_loc = pens[0] if len(pens) > 0 else None
                 penales_vis = pens[1] if len(pens) > 1 else None
-            metadata_json = json.dumps(content.get('stats', {})) 
+            metadata_json = json.dumps(content.get('stats', {}))
+            # Árbitro, estadio, figura, ida/vuelta, público y clima
+            info = match_facts.get('infoBox') or {}
+            llave = info.get('legInfo') or {}
+            figura = match_facts.get('playerOfTheMatch') or {}
+            if figura.get('id'): upsert_jugador(conn, figura['id'], extraer_nombre(figura.get('name')))
+            clima = content.get('weather')
             conn.execute(text("""
                 INSERT INTO partidos (
-                    partido_id, edicion_id, equipo_local_id, equipo_visitante_id, 
-                    fecha_utc, ronda, goles_local, goles_visitante, penales_local, penales_visitante, estado, metadata
+                    partido_id, edicion_id, equipo_local_id, equipo_visitante_id,
+                    fecha_utc, ronda, goles_local, goles_visitante, penales_local, penales_visitante, estado, metadata,
+                    arbitro_id, estadio_id, jugador_del_partido_id, llave_numero, llave_partido_id, asistencia, clima
                 ) VALUES (
-                    :p_id, :ed_id, :loc, :vis, :fecha, :ronda, :gl, :gv, :pl, :pv, :est, :meta
+                    :p_id, :ed_id, :loc, :vis, :fecha, :ronda, :gl, :gv, :pl, :pv, :est, :meta,
+                    :arb, :estadio, :figura, :llave, :llave_pid, :asist, :clima
                 ) ON CONFLICT (partido_id) DO UPDATE SET
                     estado = EXCLUDED.estado, goles_local = EXCLUDED.goles_local, goles_visitante = EXCLUDED.goles_visitante,
-                    penales_local = EXCLUDED.penales_local, penales_visitante = EXCLUDED.penales_visitante
+                    penales_local = EXCLUDED.penales_local, penales_visitante = EXCLUDED.penales_visitante,
+                    arbitro_id = COALESCE(EXCLUDED.arbitro_id, partidos.arbitro_id),
+                    estadio_id = COALESCE(EXCLUDED.estadio_id, partidos.estadio_id),
+                    jugador_del_partido_id = COALESCE(EXCLUDED.jugador_del_partido_id, partidos.jugador_del_partido_id),
+                    llave_numero = COALESCE(EXCLUDED.llave_numero, partidos.llave_numero),
+                    llave_partido_id = COALESCE(EXCLUDED.llave_partido_id, partidos.llave_partido_id),
+                    asistencia = COALESCE(EXCLUDED.asistencia, partidos.asistencia),
+                    clima = COALESCE(EXCLUDED.clima, partidos.clima)
             """), {
                 "p_id": partido_id, "ed_id": edicion_id, "loc": loc_id, "vis": vis_id,
                 "fecha": fecha, "ronda": ronda, "gl": goles_loc, "gv": goles_vis,
                 "pl": penales_loc, "pv": penales_vis, "est": status.get('reason', {}).get('short', 'N/A'),
-                "meta": metadata_json
+                "meta": metadata_json,
+                "arb": upsert_arbitro(conn, info), "estadio": upsert_estadio(conn, info),
+                "figura": figura.get('id') or None, "llave": entero(llave.get('bestOfNum')),
+                # linkToOtherLeg: "/matches/a-vs-b/3wkloc4n#5062596"
+                "llave_pid": entero(str(llave.get('linkToOtherLeg') or '').rpartition('#')[2]),
+                "asist": entero(info.get('Attendance')), "clima": json.dumps(clima) if clima else None,
             })
             eventos = match_facts.get('events', {}).get('events', []) if isinstance(match_facts.get('events'), dict) else []
             tarjetas = tarjetas_por_jugador(eventos)
@@ -395,6 +508,51 @@ def procesar_partidos(conn, carpeta_matches):
                 jugadores_lineup += [(team.get('id'), p, True) for p in team.get('starters') or []]
                 jugadores_lineup += [(team.get('id'), p, False) for p in team.get('subs') or []]
 
+            # Un registro por equipo (técnico, formación, rating, edad y valor del once, color)
+            # y sus bajas (lesionados/suspendidos), que se rehacen en cada carga
+            colores = (gen.get('teamColors') or {}).get('lightMode') or {}
+            conn.execute(text("DELETE FROM bajas WHERE partido_id = :pid"), {"pid": partido_id})
+            for team_key, t_id, es_local in (('homeTeam', loc_id, True), ('awayTeam', vis_id, False)):
+                team = lineups.get(team_key) or {}
+                tecnico = team.get('coach') if isinstance(team.get('coach'), dict) else {}
+                if tecnico.get('id'):
+                    conn.execute(text("""
+                        INSERT INTO tecnicos (tecnico_id, nombre_completo, nombre, apellido, pais, pais_codigo)
+                        VALUES (:tid, :nom, :n, :a, :pais, :cod)
+                        ON CONFLICT (tecnico_id) DO UPDATE SET nombre_completo = EXCLUDED.nombre_completo,
+                            nombre = COALESCE(EXCLUDED.nombre, tecnicos.nombre), apellido = COALESCE(EXCLUDED.apellido, tecnicos.apellido),
+                            pais = COALESCE(EXCLUDED.pais, tecnicos.pais), pais_codigo = COALESCE(EXCLUDED.pais_codigo, tecnicos.pais_codigo)
+                    """), {"tid": tecnico['id'], "nom": extraer_nombre(tecnico.get('name')), "n": tecnico.get('firstName') or None,
+                           "a": tecnico.get('lastName') or None, "pais": tecnico.get('countryName') or None,
+                           "cod": tecnico.get('countryCode') or None})
+                conn.execute(text("""
+                    INSERT INTO partido_equipos (partido_id, equipo_id, es_local, tecnico_id, formacion, rating,
+                                                 edad_promedio_titulares, valor_mercado_titulares, color)
+                    VALUES (:pid, :eqid, :local, :tec, :form, :rating, :edad, :valor, :color)
+                    ON CONFLICT (partido_id, equipo_id) DO UPDATE SET es_local = EXCLUDED.es_local,
+                        tecnico_id = COALESCE(EXCLUDED.tecnico_id, partido_equipos.tecnico_id),
+                        formacion = COALESCE(EXCLUDED.formacion, partido_equipos.formacion),
+                        rating = COALESCE(EXCLUDED.rating, partido_equipos.rating),
+                        edad_promedio_titulares = COALESCE(EXCLUDED.edad_promedio_titulares, partido_equipos.edad_promedio_titulares),
+                        valor_mercado_titulares = COALESCE(EXCLUDED.valor_mercado_titulares, partido_equipos.valor_mercado_titulares),
+                        color = COALESCE(EXCLUDED.color, partido_equipos.color)
+                """), {"pid": partido_id, "eqid": t_id, "local": es_local, "tec": tecnico.get('id') or None,
+                       "form": team.get('formation') or None, "rating": team.get('rating'),
+                       "edad": team.get('averageStarterAge'), "valor": team.get('totalStarterMarketValue'),
+                       "color": colores.get('home' if es_local else 'away')})
+                for baja in team.get('unavailable') or []:
+                    if not baja.get('id'): continue
+                    motivo = baja.get('unavailability') or {}
+                    upsert_perfil(conn, baja)
+                    conn.execute(text("""
+                        INSERT INTO bajas (partido_id, equipo_id, jugador_id, tipo, lesion_id, regreso_estimado)
+                        VALUES (:pid, :eqid, :jid, :tipo, :lesion, :regreso)
+                        ON CONFLICT (partido_id, jugador_id) DO NOTHING
+                    """), {"pid": partido_id, "eqid": t_id, "jid": baja['id'], "tipo": motivo.get('type'),
+                           "lesion": entero(motivo.get('injuryId')), "regreso": motivo.get('expectedReturn')})
+
+            # FotMob marca solo al capitán: en los equipos sin capitán marcado queda NULL, no False
+            con_capitan = {t_id for t_id, p, _ in jugadores_lineup if p.get('isCaptain')}
             for t_id, p, es_titular in jugadores_lineup:
                 j_id = p.get('id')
                 if not j_id: continue
@@ -403,14 +561,20 @@ def procesar_partidos(conn, carpeta_matches):
                 cambios = (p.get('performance') or {}).get('substitutionEvents') or []
                 entrada = next((c.get('time') for c in cambios if c.get('type') == 'subIn'), None)
                 salida = next((c.get('time') for c in cambios if c.get('type') == 'subOut'), None)
-                upsert_jugador(conn, j_id, extraer_nombre(p.get('name')))
+                upsert_perfil(conn, p)
                 conn.execute(text("""
-                    INSERT INTO alineaciones (partido_id, equipo_id, jugador_id, es_titular, dorsal, posicion, minuto_entrada, minuto_salida)
-                    VALUES (:pid, :eqid, :jid, :tit, :dorsal, :pos, :ent, :sal)
+                    INSERT INTO alineaciones (partido_id, equipo_id, jugador_id, es_titular, dorsal, posicion, minuto_entrada, minuto_salida,
+                                              edad, valor_mercado, es_capitan)
+                    VALUES (:pid, :eqid, :jid, :tit, :dorsal, :pos, :ent, :sal, :edad, :valor, :cap)
                     ON CONFLICT (partido_id, jugador_id) DO UPDATE SET
-                        minuto_entrada = EXCLUDED.minuto_entrada, minuto_salida = EXCLUDED.minuto_salida
+                        minuto_entrada = EXCLUDED.minuto_entrada, minuto_salida = EXCLUDED.minuto_salida,
+                        edad = COALESCE(EXCLUDED.edad, alineaciones.edad),
+                        valor_mercado = COALESCE(EXCLUDED.valor_mercado, alineaciones.valor_mercado),
+                        es_capitan = COALESCE(EXCLUDED.es_capitan, alineaciones.es_capitan)
                 """), {"pid": partido_id, "eqid": t_id, "jid": j_id, "tit": es_titular, "dorsal": p.get('shirtNumber'),
-                       "pos": str(posicion) if posicion is not None else None, "ent": entrada, "sal": salida})
+                       "pos": str(posicion) if posicion is not None else None, "ent": entrada, "sal": salida,
+                       "edad": entero(p.get('age')), "valor": entero(p.get('marketValue')),
+                       "cap": bool(p.get('isCaptain')) if t_id in con_capitan else None})
 
             # Desde el Clausura 2026 FotMob manda eventId 0 en goles y tarjetas: se les
             # da un ID negativo estable por partido (no choca con los de FotMob) y se
@@ -478,7 +642,8 @@ if __name__ == "__main__":
         else:
             print(f"Advertencia: No se encontró la carpeta {carpeta_leagues.resolve()}")
         if carpeta_matches.exists():
-            procesar_partidos(conn, carpeta_matches)
+            temporadas = temporadas_por_partido(carpeta_leagues) if carpeta_leagues.exists() else {}
+            procesar_partidos(conn, carpeta_matches, temporadas)
         else:
             print(f"Advertencia: No se encontró la carpeta {carpeta_matches.resolve()}")
         print("--- Carga finalizada y guardada con éxito ---")

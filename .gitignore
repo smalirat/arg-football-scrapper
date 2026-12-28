@@ -4,6 +4,9 @@
 
 chrome_profile/
 
+# JSON crudos que bajan los scrapers (ligas, partidos, jugadores, equipos): quedan en local
+data/fotmob/
+
 checkpoint.json
 *.log
 
